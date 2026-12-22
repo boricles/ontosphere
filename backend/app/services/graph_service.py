@@ -179,6 +179,12 @@ class GraphService:
                     label=props.get("label", ""),
                     description=props.get("description", ""),
                     node_type=node_type or "class",
+                    properties={
+                        k: v
+                        for k, v in props.items()
+                        if not k.startswith("_")
+                        and k not in ("uri", "label", "description", "node_type")
+                    },
                 )
             )
 

@@ -115,13 +115,32 @@ def _export_rdf(
     g.add((onto_uri, RDF.type, OWL.Ontology))
 
     # -- Nodes --
+    # Properties are typed after the edges are read, because whether a
+    # property is an object or a datatype property depends on its range.
+    node_kinds: dict[URIRef, str] = {}
+    property_uris: list[URIRef] = []
+    domains: dict[URIRef, list[URIRef]] = {}
+    ranges: dict[URIRef, list[URIRef]] = {}
+
+    def _add_property(prop: URIRef) -> None:
+        if prop not in domains:
+            property_uris.append(prop)
+            domains[prop] = []
+            ranges[prop] = []
+
+    def _add_unique(values: list[URIRef], value: URIRef) -> None:
+        if value not in values:
+            values.append(value)
+
     for node in graph_data.nodes:
         node_uri = _resolve_uri(node.uri, NS)
+        node_kinds[node_uri] = node.node_type
 
-        if node.node_type == "class":
-            g.add((node_uri, RDF.type, OWL.Class))
-        elif node.node_type == "property":
-            g.add((node_uri, RDF.type, OWL.ObjectProperty))
+        if node.node_type == "property":
+            _add_property(node_uri)
+            datatype = (node.properties or {}).get("range_datatype")
+            if isinstance(datatype, str) and datatype.startswith("xsd:"):
+                _add_unique(ranges[node_uri], XSD[datatype.split(":", 1)[1]])
         elif node.node_type == "individual":
             g.add((node_uri, RDF.type, OWL.NamedIndividual))
         else:
@@ -141,34 +160,49 @@ def _export_rdf(
         if edge_type == "SUBCLASS_OF":
             g.add((source, RDFS.subClassOf, target))
         elif edge_type == "DOMAIN":
-            g.add((source, RDFS.domain, target))
+            _add_property(source)
+            _add_unique(domains[source], target)
         elif edge_type == "RANGE":
-            # Check if target is an XSD datatype
+            _add_property(source)
             if edge.target_uri.startswith("xsd:"):
-                datatype_name = edge.target_uri.split(":", 1)[1]
-                g.add((source, RDFS.range, XSD[datatype_name]))
+                _add_unique(ranges[source], XSD[edge.target_uri.split(":", 1)[1]])
             else:
-                g.add((source, RDFS.range, target))
-        elif edge_type == "HAS_PROPERTY":
-            g.add((source, OWL.hasKey, target))
+                _add_unique(ranges[source], target)
+        elif edge_type == "HAS_PROPERTY" and node_kinds.get(target) == "property":
+            # Class -> property: the class is a domain of the property.
+            # (owl:hasKey means something else and takes an RDF list.)
+            _add_property(target)
+            _add_unique(domains[target], source)
         elif edge_type == "EQUIVALENT_TO":
             g.add((source, OWL.equivalentClass, target))
-        elif edge_type == "RELATED_TO":
-            # Generic relationship -- create an object property assertion
-            rel_uri = _resolve_uri(edge.label or "relatedTo", NS)
-            g.add((rel_uri, RDF.type, OWL.ObjectProperty))
-            g.add((rel_uri, RDFS.domain, source))
-            g.add((rel_uri, RDFS.range, target))
         elif edge_type == "DISJOINT_WITH":
             g.add((source, OWL.disjointWith, target))
         else:
-            # Custom relationship type -- model as an object property
-            rel_uri = _resolve_uri(edge.label or edge.edge_type, NS)
-            g.add((rel_uri, RDF.type, OWL.ObjectProperty))
-            if edge.label:
+            # RELATED_TO, HAS_PROPERTY between two classes, and custom
+            # relationship types: model as an object property.
+            default_name = {
+                "RELATED_TO": "relatedTo",
+                "HAS_PROPERTY": "hasProperty",
+            }.get(edge_type, edge.edge_type)
+            rel_uri = _resolve_uri(edge.label or default_name, NS)
+            _add_property(rel_uri)
+            if edge.label and edge_type != "RELATED_TO":
                 g.add((rel_uri, RDFS.label, Literal(edge.label)))
-            g.add((rel_uri, RDFS.domain, source))
-            g.add((rel_uri, RDFS.range, target))
+            _add_unique(domains[rel_uri], source)
+            _add_unique(ranges[rel_uri], target)
+
+    # -- Properties --
+    for prop in property_uris:
+        prop_ranges = ranges[prop]
+        is_datatype = bool(prop_ranges) and all(
+            str(r).startswith(str(XSD)) for r in prop_ranges
+        )
+        g.add((prop, RDF.type, OWL.DatatypeProperty if is_datatype else OWL.ObjectProperty))
+        if not is_datatype:
+            # A datatype among object ranges cannot be expressed; keep the classes.
+            prop_ranges = [r for r in prop_ranges if not str(r).startswith(str(XSD))]
+        _add_union(g, prop, RDFS.domain, domains[prop], OWL.Class)
+        _add_union(g, prop, RDFS.range, prop_ranges, RDFS.Datatype if is_datatype else OWL.Class)
 
     # -- Serialise --
     format_map = {
@@ -192,6 +226,30 @@ def _export_rdf(
         len(serialised) if serialised else 0,
     )
     return serialised
+
+
+def _add_union(g, subject, predicate, values, union_type) -> None:
+    """Add ``subject predicate value``; for several values, use one owl:unionOf.
+
+    Several rdfs:domain (or rdfs:range) triples mean the *intersection* of the
+    classes in OWL, so a property used between several pairs of classes would
+    otherwise claim that its subjects belong to all of them at once.
+    """
+    from rdflib import BNode
+    from rdflib.collection import Collection
+    from rdflib.namespace import OWL, RDF
+
+    if not values:
+        return
+    if len(values) == 1:
+        g.add((subject, predicate, values[0]))
+        return
+    union = BNode()
+    members = BNode()
+    Collection(g, members, list(values))
+    g.add((union, RDF.type, union_type))
+    g.add((union, OWL.unionOf, members))
+    g.add((subject, predicate, union))
 
 
 def _resolve_uri(uri_or_fragment: str, namespace: Namespace) -> "URIRef":

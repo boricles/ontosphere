@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- OWL export: a property used between several pairs of classes (for example several unnamed RELATED_TO edges, which all become `relatedTo`) now gets one `rdfs:domain` / `rdfs:range` with `owl:unionOf`. Several `rdfs:domain` triples mean the intersection of the classes in OWL.
+- OWL export: HAS_PROPERTY from a class to a property is now written as the property's `rdfs:domain`, not as `owl:hasKey`, which means something else and takes an RDF list. HAS_PROPERTY between two classes becomes an object property.
+- OWL export: properties with a datatype range (`range_datatype`, for example `xsd:float`) are now `owl:DatatypeProperty` with that `rdfs:range`. Before, they were exported as object properties and the datatype was dropped, because the graph read did not carry extra node properties.
+
 ## [0.4.0] - 2026-05-25
 
 ### Added
